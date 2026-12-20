@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import plistlib
+import subprocess
 import tempfile
 from unittest.mock import patch, MagicMock
 
@@ -14,10 +15,12 @@ from mxtop.utils import (
     get_ram_metrics_dict,
     parse_powermetrics,
     cleanup_tmp_files,
+    run_powermetrics_process,
     get_soc_info,
     _SOC_SPECS,
     _SOC_DEFAULT,
     _READ_TAIL_BYTES,
+    _TMP_PREFIX,
 )
 
 
@@ -203,6 +206,61 @@ class TestCleanupTmpFiles:
     def test_no_files_no_error(self, tmp_path, monkeypatch):
         monkeypatch.setattr("mxtop.utils._TMP_PREFIX", str(tmp_path / "nonexistent"))
         cleanup_tmp_files()  # should not raise
+
+
+# ---------------------------------------------------------------------------
+# run_powermetrics_process
+# ---------------------------------------------------------------------------
+
+class TestRunPowermetricsProcess:
+    @pytest.fixture
+    def popen_calls(self, monkeypatch):
+        """Capture the argv passed to subprocess.Popen instead of spawning."""
+        calls = []
+
+        def _fake_popen(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            return MagicMock()
+
+        monkeypatch.setattr("mxtop.utils.subprocess.Popen", _fake_popen)
+        monkeypatch.setattr("mxtop.utils.cleanup_tmp_files", lambda: None)
+        return calls
+
+    def test_root_runs_powermetrics_directly(self, popen_calls, monkeypatch):
+        """As root, no nested sudo: powermetrics shares our process group."""
+        monkeypatch.setattr("mxtop.utils.os.geteuid", lambda: 0)
+
+        run_powermetrics_process("1")
+
+        cmd, kwargs = popen_calls[-1]
+        assert cmd == [
+            "/usr/bin/nice", "-n10",
+            "/usr/bin/powermetrics",
+            "--samplers", "cpu_power,gpu_power,thermal",
+            "-o", f"{_TMP_PREFIX}1",
+            "-f", "plist",
+            "-i", "1000",
+        ]
+        assert kwargs["stdin"] == subprocess.PIPE
+        assert kwargs["stdout"] == subprocess.DEVNULL
+        assert kwargs["stderr"] == subprocess.DEVNULL
+
+    def test_non_root_wraps_in_sudo(self, popen_calls, monkeypatch):
+        """Without root, keep the sudo prefix so powermetrics can prompt."""
+        monkeypatch.setattr("mxtop.utils.os.geteuid", lambda: 501)
+
+        run_powermetrics_process("2", nice=5, interval=250)
+
+        cmd, _ = popen_calls[-1]
+        assert cmd == [
+            "/usr/bin/sudo",
+            "/usr/bin/nice", "-n5",
+            "/usr/bin/powermetrics",
+            "--samplers", "cpu_power,gpu_power,thermal",
+            "-o", f"{_TMP_PREFIX}2",
+            "-f", "plist",
+            "-i", "250",
+        ]
 
 
 # ---------------------------------------------------------------------------
